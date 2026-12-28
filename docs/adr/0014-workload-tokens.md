@@ -29,10 +29,13 @@ client library would be a large dependency for it.
 
 ### Fail closed
 
-A request that carries the header is decided by it. An unreachable API server,
-a malformed or oversized answer, a wrong audience or an unknown account is a
-`403`, never a fall back to the service header or to nobody. A token beside a
-verified Access assertion is refused as ambiguous.
+A request that carries the header is decided by it. A wrong audience, an
+unknown account or a malformed or oversized answer is a `403`. When the token
+cannot be checked at all, because a rate limit is spent or the API server does
+not answer within 3 seconds, or answers 429 or 5xx, it is a `503` with
+`Retry-After`: nothing is known against the token. Neither falls back to the
+service header or to nobody. A token beside a verified Access assertion is
+refused as ambiguous.
 
 The audience in the answer is checked because an authenticator that does not
 know about audiences answers without one, and then "authenticated" means for
@@ -41,11 +44,19 @@ the API server.
 ### What is bounded
 
 An accepted token is remembered for 30 seconds, by its SHA-256, and never past
-its expiry. Refusals are not remembered. Tokens not seen before share a rate of
-two reviews a second with a burst of ten; tokens accepted before have their own
-budget, so junk cannot lock out a pod whose token was accepted. A pod whose
-token has just rotated is new again, and during a flood it can be refused until
-the flood stops.
+its expiry. Refusals are not remembered. Requests carrying the same token
+share one review, which is charged once and goes on when one of them hangs up.
+
+A token not seen before is charged to the address of the TCP connection, one
+review a second with a burst of 5, and then to a total of ten a second with a
+burst of 30. No forwarded header is read. One address therefore takes at most a
+tenth of the total and cannot keep a rotated token from another address out.
+Many addresses together still can. At most 1024 addresses are tracked; the one
+heard from longest ago makes room. Tokens accepted before have their own budget,
+and lose it when the API server stops accepting them.
+
+Refusals are logged with method, path without query, peer address and reason,
+at most one a second with a burst of 10, and a count of those left out.
 
 ### A restriction on a service
 

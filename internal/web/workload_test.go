@@ -16,7 +16,7 @@ import (
 // pods is a workload verifier that knows two tokens.
 type pods map[string]identity.User
 
-func (p pods) Verify(_ context.Context, token string) (identity.User, error) {
+func (p pods) Verify(_ context.Context, token, _ string) (identity.User, error) {
 	if u, ok := p[token]; ok {
 		return u, nil
 	}
