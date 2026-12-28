@@ -406,3 +406,17 @@ func TestWorkloadMiddleware(t *testing.T) {
 		t.Errorf("off, with an assertion: %+v", r)
 	}
 }
+
+func TestWorkloadTokenExpiringDuringTheReview(t *testing.T) {
+	a := newAPIServer(t)
+	p := newPod(t, a)
+	asked := 0
+	// The clock passes exp between the check before the call and the answer.
+	p.v.Now = func() time.Time {
+		asked++
+		return workloadNow.Add(time.Duration(asked-1) * time.Minute)
+	}
+	if u, err := p.verify(podToken("a", workloadNow.Add(30*time.Second))); err == nil || a.calls.Load() != 1 {
+		t.Errorf("accepted as %+v, calls %d", u, a.calls.Load())
+	}
+}

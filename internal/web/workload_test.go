@@ -66,6 +66,10 @@ func refusedToARestrictedService(e *env, cm *model.Comment) [][3]string {
 	b, c, col, label := e.board.Slug, string(e.card.ID), string(e.board.Columns[1].ID), string(e.board.Labels[0].ID)
 	api := "/api/v1/boards/" + b
 	page := "/b/" + b
+	columns := make([]string, len(e.board.Columns))
+	for i, column := range e.board.Columns {
+		columns[i] = `"` + string(column.ID) + `"`
+	}
 	return [][3]string{
 		{"DELETE", "/api/v1/cards/" + c, ""},
 		{"DELETE", "/api/v1/comments/" + string(cm.ID), ""},
@@ -77,7 +81,7 @@ func refusedToARestrictedService(e *env, cm *model.Comment) [][3]string {
 		{"PUT", api + "/layout", `{"layout":"rows"}`},
 		{"PUT", api + "/sla", `{}`},
 		{"POST", api + "/columns", `{"name":"New"}`},
-		{"PUT", api + "/columns/order", `{"order":[]}`},
+		{"PUT", api + "/columns/order", `{"order":[` + strings.Join(columns, ",") + `]}`},
 		{"PATCH", api + "/columns/" + col, `{"name":"Other"}`},
 		{"POST", api + "/labels", `{"name":"new","color":"#000000"}`},
 		{"PATCH", api + "/labels/" + label, `{"name":"other"}`},
@@ -139,8 +143,8 @@ func TestAServiceWithoutTheRestrictionKeepsItsRights(t *testing.T) {
 		}
 		cm.ID = own.ID
 		f := refusedToARestrictedService(e, cm)[i]
-		if rr := e.asPod("other", f[0], f[1], f[2]); rr.Code == http.StatusForbidden {
-			t.Errorf("%s %s = 403 for the unrestricted service: %s", f[0], f[1], rr.Body)
+		if rr := e.asPod("other", f[0], f[1], f[2]); rr.Code >= 400 {
+			t.Errorf("%s %s = %d for the unrestricted service: %s", f[0], f[1], rr.Code, rr.Body)
 		}
 	}
 }

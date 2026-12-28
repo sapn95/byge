@@ -222,6 +222,10 @@ func (v *WorkloadVerifier) Verify(ctx context.Context, token string) (User, erro
 		return User{}, err
 	}
 	// Counted from before the call, so a slow answer does not stretch it.
+	// The answer can arrive after the token has run out.
+	if !v.now().Before(exp) {
+		return User{}, errors.New("identity: workload token has expired")
+	}
 	// The expiry is checked before the cache is read, so this never outlives it.
 	v.put(key, reviewed{user: u, fresh: now.Add(positiveTTL), exp: exp}, now)
 	return u, nil
