@@ -31,6 +31,11 @@ spec:
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- $workload := .Values.workloadIdentity | default dict }}
+      {{- if $workload.enabled }}
+      serviceAccountName: {{ include "byge.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- if and (eq .Values.storage "postgres") .Values.postgres.enabled }}
       # The app exits when the database is unreachable at startup rather than
       # retrying, so without this the first install spends a minute in
@@ -100,6 +105,20 @@ spec:
             - name: AUTH_HEADER
               value: {{ $auth.identityHeader | quote }}
             {{- end }}
+            {{- if $workload.enabled }}
+            - name: AUTH_WORKLOAD_AUDIENCE
+              value: {{ $workload.audience | quote }}
+            {{- $accounts := list }}
+            {{- range $workload.accounts }}
+            {{- $accounts = append $accounts (printf "%s=%s:%s" .user .service .group) }}
+            {{- end }}
+            - name: AUTH_WORKLOAD_ACCOUNTS
+              value: {{ join "," $accounts | quote }}
+            {{- with $workload.restrictedServices }}
+            - name: AUTH_RESTRICTED_SERVICES
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.app.viewers }}
             # Displayed, never enforced: the sign-in in front of the board is
             # what admits anybody. See values.yaml.
@@ -162,6 +181,12 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $workload.enabled }}
+            # Where the app looks for its own token and the cluster CA.
+            - name: serviceaccount
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
             {{- if eq .Values.storage "sqlite" }}
             # The only writable path that survives the pod. fsGroup 65532 in
             # podSecurityContext is what lets the non-root user write to it.
@@ -264,6 +289,19 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $workload.enabled }}
+        - name: serviceaccount
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: {{ $workload.tokenExpirationSeconds }}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        {{- end }}
         {{- if eq .Values.storage "sqlite" }}
         - name: data
           persistentVolumeClaim:

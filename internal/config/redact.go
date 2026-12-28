@@ -143,6 +143,16 @@ func settingValue(v reflect.Value) string {
 			return "1 pair"
 		}
 		return fmt.Sprintf("%d pairs", len(value))
+	case []string:
+		return strings.Join(value, ",")
+	case []WorkloadAccount:
+		// Account names and no secrets: which one arrived is the question a
+		// refused pod raises.
+		out := make([]string, 0, len(value))
+		for _, a := range value {
+			out = append(out, a.Username+"="+a.Service+":"+a.Group)
+		}
+		return strings.Join(out, ",")
 	case []Viewer:
 		// Same reasoning as the pairs above: the roster is people's addresses,
 		// and what a report is read for is whether the list arrived at all.

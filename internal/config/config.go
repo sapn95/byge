@@ -83,6 +83,16 @@ type Config struct {
 	AuthServiceHeader string `env:"AUTH_SERVICE_HEADER"` // access mode only; the header whose mere presence marks a request as the service caller, set only by a network-isolated in-cluster caller
 	AuthServiceGroup  string `env:"AUTH_SERVICE_GROUP"`  // the idp group name that caller is treated as holding, so the owner can grant it through the access page; lowercased on read
 
+	// Pods in the same Kubernetes cluster, each proving who it is with its own
+	// short-lived service account token in `X-Workload-Token`; see
+	// docs/adr/0014. Access mode only. The audience and the accounts are set
+	// together or not at all, and with neither the header is not read.
+	AuthWorkloadAudience  string            `env:"AUTH_WORKLOAD_AUDIENCE"`   // the audience the pods' tokens are projected with, e.g. byge
+	AuthWorkloadAccounts  []WorkloadAccount `env:"AUTH_WORKLOAD_ACCOUNTS"`   // allow list, comma-separated `system:serviceaccount:<namespace>:<account>=<service>:<group>`
+	AuthWorkloadOwnFile   string            `env:"AUTH_WORKLOAD_TOKEN_FILE"` // this app's own service account token for the TokenReview, read on every review; empty means the file named token where a pod's service account is mounted
+	AuthWorkloadCAFile    string            `env:"AUTH_WORKLOAD_CA_FILE"`    // the cluster CA the API server is verified with, read on start; empty means ca.crt in that same directory
+	AuthRestrictedService []string          `env:"AUTH_RESTRICTED_SERVICES"` // comma-separated service names that may not delete anything or administer a board
+
 	// Who the board says may see it, as a mail address list: `Ada Lovelace
 	// <ada@example.com>, grace@example.com`. Shown in the app bar and nowhere
 	// else. This is a copy of a list kept somewhere else, so one address per
@@ -122,6 +132,18 @@ type Config struct {
 	LogLevel    string `env:"LOG_LEVEL"`    // debug | info | warn | error
 	LogFormat   string `env:"LOG_FORMAT"`   // text | json
 }
+
+// WorkloadAccount is one entry of AUTH_WORKLOAD_ACCOUNTS.
+type WorkloadAccount struct {
+	Username string
+	Service  string
+	Group    string
+}
+
+// LegacyService is the name the AUTH_SERVICE_HEADER caller has, which
+// AUTH_RESTRICTED_SERVICES may name. identity.ServiceCaller is the same name;
+// a test in cmd/byge holds the two together.
+const LegacyService = "aemtli"
 
 // Storage backends accepted by STORAGE.
 const (
@@ -179,8 +201,14 @@ func FromEnv(get Lookup) (Config, error) {
 		AccessGroupsClaim:  env("ACCESS_GROUPS_CLAIM", ""),
 		AuthServiceHeader:  env("AUTH_SERVICE_HEADER", ""),
 		AuthServiceGroup:   strings.ToLower(env("AUTH_SERVICE_GROUP", "")),
-		LogLevel:           strings.ToLower(env("LOG_LEVEL", "info")),
-		LogFormat:          strings.ToLower(env("LOG_FORMAT", "text")),
+
+		AuthWorkloadAudience:  env("AUTH_WORKLOAD_AUDIENCE", ""),
+		AuthWorkloadOwnFile:   env("AUTH_WORKLOAD_TOKEN_FILE", ""),
+		AuthWorkloadCAFile:    env("AUTH_WORKLOAD_CA_FILE", ""),
+		AuthRestrictedService: splitList(env("AUTH_RESTRICTED_SERVICES", "")),
+
+		LogLevel:  strings.ToLower(env("LOG_LEVEL", "info")),
+		LogFormat: strings.ToLower(env("LOG_FORMAT", "text")),
 
 		BackupDir:          env("BACKUP_DIR", ""),
 		BackupS3Bucket:     env("BACKUP_S3_BUCKET", ""),
@@ -220,6 +248,11 @@ func FromEnv(get Lookup) (Config, error) {
 		return c, err
 	}
 	c.Avatars = avatars
+	accounts, err := parseWorkloadAccounts(env("AUTH_WORKLOAD_ACCOUNTS", ""))
+	if err != nil {
+		return c, err
+	}
+	c.AuthWorkloadAccounts = accounts
 	viewers, err := parseViewers(env("AUTH_VIEWERS", ""))
 	if err != nil {
 		return c, err
@@ -266,6 +299,47 @@ func parseAvatars(spec string) (map[string]string, error) {
 type Viewer struct {
 	Email string
 	Name  string
+}
+
+// splitList reads a comma-separated list, dropping blanks.
+func splitList(spec string) []string {
+	var out []string
+	for _, v := range strings.Split(spec, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// parseWorkloadAccounts reads "system:serviceaccount:ns:account=service:group"
+// pairs. A wrong or repeated entry is refused on start: skipping it would leave
+// a pod locked out, or in as somebody else, with nothing saying why.
+func parseWorkloadAccounts(spec string) ([]WorkloadAccount, error) {
+	var out []WorkloadAccount
+	seen := map[string]bool{}
+	for _, entry := range splitList(spec) {
+		user, rest, ok := strings.Cut(entry, "=")
+		service, group, ok2 := strings.Cut(rest, ":")
+		user, service = strings.TrimSpace(user), strings.TrimSpace(service)
+		group = strings.ToLower(strings.TrimSpace(group))
+		parts := strings.Split(user, ":")
+		if !ok || !ok2 || group == "" || !isServiceName(service) ||
+			len(parts) != 4 || parts[0] != "system" || parts[1] != "serviceaccount" || parts[2] == "" || parts[3] == "" {
+			return nil, fmt.Errorf("AUTH_WORKLOAD_ACCOUNTS: %q is not system:serviceaccount:<namespace>:<account>=<service>:<group>, with a service name of lower-case letters, digits and hyphens", entry)
+		}
+		if seen[user] {
+			return nil, fmt.Errorf("AUTH_WORKLOAD_ACCOUNTS: %s is listed twice", user)
+		}
+		seen[user] = true
+		out = append(out, WorkloadAccount{Username: user, Service: service, Group: group})
+	}
+	return out, nil
+}
+
+// isServiceName keeps a name to what reads well after "service:".
+func isServiceName(s string) bool {
+	return s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-") == ""
 }
 
 // parseViewers reads AUTH_VIEWERS as a mail address list, which is the format
@@ -346,7 +420,10 @@ func (c Config) Validate() error {
 	// caller but gives it no principal to be granted, and a group with no
 	// header is a principal nothing can ever present. Refused on start, like
 	// the backup-target guards, rather than discovered as a silent no-op.
-	if (c.AuthServiceHeader == "") != (c.AuthServiceGroup == "") {
+	// With workload tokens configured, a group left behind after the header was
+	// removed is allowed: turning the header off is one variable, not two.
+	leftover := c.AuthServiceHeader == "" && len(c.AuthWorkloadAccounts) > 0
+	if (c.AuthServiceHeader == "") != (c.AuthServiceGroup == "") && !leftover {
 		return fmt.Errorf("AUTH_SERVICE_HEADER and AUTH_SERVICE_GROUP: set both or neither; a header with no group grants nothing, and a group with no header can never be presented")
 	}
 	// The service header is read only in access mode, so setting it under none
@@ -354,6 +431,9 @@ func (c Config) Validate() error {
 	// carries a group through AUTH_GROUPS_HEADER instead.)
 	if c.AuthServiceHeader != "" && c.AuthMode != AuthAccess {
 		return fmt.Errorf("AUTH_SERVICE_HEADER: read only when AUTH_MODE is %q; in %q it turns nothing", AuthAccess, c.AuthMode)
+	}
+	if err := c.validateWorkload(); err != nil {
+		return err
 	}
 	// Nothing can be identified in none mode, so requiring an identity there
 	// would refuse every request including the operator's. Refused on start
@@ -375,6 +455,28 @@ func (c Config) Validate() error {
 		return fmt.Errorf("LISTEN_ADDR: %w", err)
 	}
 	return c.validateBackup()
+}
+
+// validateWorkload refuses half a workload-token setup, and a restriction that
+// names nobody: a typo there would leave the service it meant unrestricted.
+func (c Config) validateWorkload() error {
+	on := c.AuthWorkloadAudience != ""
+	if on != (len(c.AuthWorkloadAccounts) > 0) {
+		return fmt.Errorf("AUTH_WORKLOAD_AUDIENCE and AUTH_WORKLOAD_ACCOUNTS: set both or neither")
+	}
+	if on && c.AuthMode != AuthAccess {
+		return fmt.Errorf("AUTH_WORKLOAD_AUDIENCE: read only when AUTH_MODE is %q; in %q it turns nothing", AuthAccess, c.AuthMode)
+	}
+	for _, name := range c.AuthRestrictedService {
+		known := name == LegacyService && c.AuthServiceHeader != ""
+		for _, a := range c.AuthWorkloadAccounts {
+			known = known || a.Service == name
+		}
+		if !known {
+			return fmt.Errorf("AUTH_RESTRICTED_SERVICES: %q is no configured service", name)
+		}
+	}
+	return nil
 }
 
 // minBackupInterval is the shortest schedule that is not a mistake. Every

@@ -1075,6 +1075,9 @@ func (k *Byge) ArchivedCards(ctx context.Context, boardID model.ID) ([]model.Car
 
 // DeleteCard removes a card for good. Archiving is the reversible one.
 func (k *Byge) DeleteCard(ctx context.Context, id model.ID) error {
+	if err := mayDelete(ctx); err != nil {
+		return err
+	}
 	c, err := k.store.GetCard(ctx, id)
 	if err != nil {
 		return err
@@ -1184,6 +1187,9 @@ func (k *Byge) AddComment(ctx context.Context, cardID model.ID, author, body str
 // one service token could take back every comment another had left, and so
 // could any request at all on a board whose AUTH_REQUIRED is off.
 func (k *Byge) DeleteComment(ctx context.Context, id model.ID, asker string) (*model.Comment, error) {
+	if err := mayDelete(ctx); err != nil {
+		return nil, err
+	}
 	c, err := k.store.GetComment(ctx, id)
 	if err != nil {
 		return nil, err
@@ -1314,6 +1320,11 @@ func (k *Byge) Bulk(ctx context.Context, boardID model.ID, action BulkAction, id
 	res := BulkResult{Failed: map[model.ID]error{}}
 	if err := k.require(ctx, boardID, model.RoleWrite); err != nil {
 		return res, err
+	}
+	if action == BulkDelete {
+		if err := mayDelete(ctx); err != nil {
+			return res, err
+		}
 	}
 	if len(ids) == 0 {
 		return res, invalid("ids", "no cards selected")

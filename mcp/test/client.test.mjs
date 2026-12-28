@@ -190,3 +190,47 @@ test('the server turns a thrown error into an error result', async () => {
   const inherited = await call({ method: 'tools/call', params: { name: 'toString' } }, ctx);
   assert.match(inherited.content[0].text, /unknown tool: toString/);
 });
+
+test('token-file reads the token for every request and never follows a redirect with it', async () => {
+  const file = join(dir, 'pod-token');
+  const cfg = loadConfig({ BYGE_URL: base, BYGE_AUTH: 'token-file', BYGE_TOKEN_FILE: file });
+  const api = makeClient(cfg);
+  seen.length = 0;
+  writeFileSync(file, 'aaa.bbb.one\n');
+  await api.get('/api/v1/one');
+  writeFileSync(file, 'aaa.bbb.two');
+  await api.get('/api/v1/two');
+  assert.deepEqual(seen.map(s => s.headers['x-workload-token']), ['aaa.bbb.one', 'aaa.bbb.two']);
+  assert.equal(seen[0].headers['cf-access-token'], undefined);
+
+  seen.length = 0;
+  await assert.rejects(api.get('/api/v1/redirect'), /redirect, which is not followed/);
+  assert.equal(seen.length, 1);
+  await assert.rejects(api.get('/api/v1/html403'), /workload token was refused/);
+
+  // Nothing is sent, and the message does not quote the file.
+  seen.length = 0;
+  for (const body of ['', 'secret\nvalue', 'two words']) {
+    writeFileSync(file, body);
+    await assert.rejects(api.get('/api/v1/x'), e => /does not hold a token/.test(e.message) && !/secret|words/.test(e.message));
+  }
+  rmSync(file);
+  await assert.rejects(api.get('/api/v1/x'), /Cannot read BYGE_TOKEN_FILE .*: ENOENT/);
+  assert.equal(seen.length, 0);
+});
+
+test('token-file refuses an address the token should not travel to', () => {
+  const load = url => loadConfig({ BYGE_URL: url, BYGE_AUTH: 'token-file', BYGE_TOKEN_FILE: '/x' });
+  for (const url of ['https://board.example.org', 'http://localhost:1', 'http://127.0.0.1:1', 'http://[::1]:1',
+    'http://byge.example.svc:17808', 'http://byge.example.svc.cluster.local', '']) {
+    assert.equal(load(url).auth, 'token-file', url);
+  }
+  for (const url of ['http://board.example.org', 'http://byge.svc.example.org', 'http://byge.cluster.local',
+    'http://examplesvc', 'http://10.0.0.1', 'http://x.svc@example.org', 'http://example.org#.svc',
+    'https://u:p@example.org', 'ftp://byge.example.svc', 'byge.example.svc']) {
+    assert.throws(() => load(url), /needs an https BYGE_URL/, url);
+  }
+  assert.throws(() => loadConfig({ BYGE_AUTH: 'token-file' }), /needs BYGE_TOKEN_FILE/);
+  // Not picked by itself.
+  assert.equal(loadConfig({ BYGE_URL: 'http://byge.example.svc', BYGE_TOKEN_FILE: '/x' }).auth, 'none');
+});

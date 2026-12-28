@@ -99,7 +99,10 @@ func (k *Byge) boardHasOwner(ctx context.Context, boardID model.ID) (bool, error
 	return false, nil
 }
 
-// RoleOn is what this caller may do with this board, "" for nothing at all.
+// RoleOn is what this caller may do with this board, "" for nothing at all. A
+// restricted service never ranks above write, whatever its group was granted,
+// which closes everything only an owner does: grants, settings, columns,
+// labels and deleting the board.
 func (k *Byge) RoleOn(ctx context.Context, u identity.User, boardID model.ID) (model.Role, error) {
 	ps, err := k.Principals(ctx, u)
 	if err != nil {
@@ -113,6 +116,9 @@ func (k *Byge) RoleOn(ctx context.Context, u identity.User, boardID model.ID) (m
 		return "", err
 	}
 	if r := roles[boardID]; r != "" {
+		if u.Restricted && r.Allows(model.RoleOwner) {
+			return model.RoleWrite, nil
+		}
 		return r, nil
 	}
 	// A board the caller holds no grant on. The bootstrap owner is treated as
@@ -225,6 +231,15 @@ func (k *Byge) require(ctx context.Context, boardID model.ID, need model.Role) e
 		return err
 	}
 	if !role.Allows(need) {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// mayDelete refuses a restricted service the deletes that need less than the
+// owner role: a card, a comment and a bulk delete.
+func mayDelete(ctx context.Context) error {
+	if identity.FromContext(ctx).Restricted {
 		return ErrForbidden
 	}
 	return nil

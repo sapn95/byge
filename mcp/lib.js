@@ -21,6 +21,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { readFileSync, openSync, closeSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
@@ -51,8 +52,8 @@ export function loadConfig(env = process.env) {
   const clientId = (env.CF_ACCESS_CLIENT_ID ?? '').trim();
   const clientSecret = (env.CF_ACCESS_CLIENT_SECRET ?? '').trim();
   let auth = (env.BYGE_AUTH ?? 'auto').trim().toLowerCase();
-  if (!['auto', 'cloudflared', 'service-token', 'none'].includes(auth)) {
-    throw new Error(`BYGE_AUTH "${auth}" is not one of auto, cloudflared, service-token, none.`);
+  if (!['auto', 'cloudflared', 'service-token', 'token-file', 'none'].includes(auth)) {
+    throw new Error(`BYGE_AUTH "${auth}" is not one of auto, cloudflared, service-token, token-file, none.`);
   }
   if (auth === 'auto') {
     if (clientId && clientSecret) auth = 'service-token';
@@ -62,11 +63,45 @@ export function loadConfig(env = process.env) {
   if (auth === 'service-token' && !(clientId && clientSecret)) {
     throw new Error('BYGE_AUTH=service-token needs CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.');
   }
+  const tokenFile = (env.BYGE_TOKEN_FILE ?? '').trim();
+  if (auth === 'token-file') {
+    if (!tokenFile) throw new Error('BYGE_AUTH=token-file needs BYGE_TOKEN_FILE.');
+    if (url && !safeForToken(url)) {
+      throw new Error('BYGE_AUTH=token-file needs an https BYGE_URL, or http to localhost or a host ending in .svc or .svc.cluster.local, with no user, query or fragment.');
+    }
+  }
   const cloudflared = (env.BYGE_CLOUDFLARED ?? 'cloudflared').trim();
-  return { url, headers, auth, clientId, clientSecret, cloudflared };
+  return { url, headers, auth, clientId, clientSecret, tokenFile, cloudflared };
+}
+
+// Where a workload token may be sent. Plain http only inside a cluster or to
+// this machine.
+function safeForToken(url) {
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (u.username || u.password || u.search || u.hash) return false;
+  if (u.protocol === 'https:') return true;
+  const host = u.hostname;
+  return u.protocol === 'http:' && (['localhost', '127.0.0.1', '[::1]'].includes(host)
+    || host.endsWith('.svc') || host.endsWith('.svc.cluster.local'));
 }
 
 // ---------------------------------------------------------------- auth
+
+// Read for every request, because the kubelet rotates the file. The shape is
+// checked here because a header value fetch refuses is quoted in its error.
+async function workloadToken(path) {
+  let token;
+  try {
+    token = (await readFile(path, 'utf8')).trim();
+  } catch (e) {
+    throw new NotSignedIn(`Cannot read BYGE_TOKEN_FILE ${path}: ${e.code || 'unreadable'}.`);
+  }
+  if (!/^[\w.-]{1,8192}$/.test(token)) {
+    throw new NotSignedIn(`BYGE_TOKEN_FILE ${path} does not hold a token.`);
+  }
+  return token;
+}
 
 function run(cmd, args, timeout = 15000) {
   return new Promise(resolve => {
@@ -94,6 +129,7 @@ function makeAuth(cfg) {
   const tok = { value: '', expires: 0 };
   return {
     async headers() {
+      if (cfg.auth === 'token-file') return { 'X-Workload-Token': await workloadToken(cfg.tokenFile) };
       if (cfg.auth === 'service-token') {
         return { 'CF-Access-Client-Id': cfg.clientId, 'CF-Access-Client-Secret': cfg.clientSecret };
       }
@@ -193,6 +229,7 @@ export function makeClient(cfg, auth = makeAuth(cfg), fetchImpl = fetch) {
     // to its sign-in page, or a 403 page in HTML. Neither is byge talking.
     if (res.status >= 300 && res.status < 400) {
       auth.forget?.();
+      if (cfg.auth === 'token-file') throw new Error(`${method} ${path}: answered with a redirect, which is not followed with a workload token. Check BYGE_URL.`);
       throw new NotSignedIn(`${method} ${path}: redirected to sign-in (${res.headers.get('location')?.split('?')[0] || 'no location'}). Call byge_login, or run: cloudflared access login ${cfg.url}`);
     }
     const text = await res.text();
@@ -204,6 +241,7 @@ export function makeClient(cfg, auth = makeAuth(cfg), fetchImpl = fetch) {
     if (!res.ok) {
       if (data === undefined && (res.status === 401 || res.status === 403)) {
         auth.forget?.();
+        if (cfg.auth === 'token-file') throw new NotSignedIn(`${method} ${path}: ${res.status}, the workload token was refused.`);
         throw new NotSignedIn(`${method} ${path}: ${res.status} from in front of byge (not JSON). The sign-in was refused or has expired. Call byge_login.`);
       }
       const msg = data && typeof data.error === 'string' ? data.error : text.trim().slice(0, 300) || res.statusText;

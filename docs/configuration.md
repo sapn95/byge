@@ -66,6 +66,16 @@ A service identity for a trusted in-cluster caller that cannot carry a Cloudflar
 | `AUTH_SERVICE_HEADER` | *(unset)* | access mode only; the header whose mere presence marks a request as the service caller, set only by a network-isolated in-cluster caller |
 | `AUTH_SERVICE_GROUP` | *(unset)* | the idp group name that caller is treated as holding, so the owner can grant it through the access page; lowercased on read |
 
+Pods in the same Kubernetes cluster, each proving who it is with its own short-lived service account token in `X-Workload-Token`; see [docs/adr/0014](adr/0014-workload-tokens.md). Access mode only. The audience and the accounts are set together or not at all, and with neither the header is not read.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AUTH_WORKLOAD_AUDIENCE` | *(unset)* | the audience the pods' tokens are projected with, e.g. byge |
+| `AUTH_WORKLOAD_ACCOUNTS` | *(unset)* | allow list, comma-separated `system:serviceaccount:<namespace>:<account>=<service>:<group>` |
+| `AUTH_WORKLOAD_TOKEN_FILE` | *(unset)* | this app's own service account token for the TokenReview, read on every review; empty means the file named token where a pod's service account is mounted |
+| `AUTH_WORKLOAD_CA_FILE` | *(unset)* | the cluster CA the API server is verified with, read on start; empty means ca.crt in that same directory |
+| `AUTH_RESTRICTED_SERVICES` | *(unset)* | comma-separated service names that may not delete anything or administer a board |
+
 Who the board says may see it, as a mail address list: `Ada Lovelace <ada@example.com>, grace@example.com`. Shown in the app bar and nowhere else. This is a copy of a list kept somewhere else, so one address per person is what reads well, and the sign-in in front of the board is what the copy has to agree with. It is drawn only for a caller the board identified. In `access` mode that means a verified assertion; in `proxy` mode it means a header, which anything that can reach the port can set, so a port reachable any other way wants `AUTH_REQUIRED` as well.
 
 | Variable | Default | Notes |

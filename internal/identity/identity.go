@@ -20,7 +20,9 @@ package identity
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -61,6 +63,9 @@ type User struct {
 	// its own. That was already true of the address, but an address only
 	// decided whose name went on a card and a group now decides who may write.
 	Groups []string
+	// Restricted marks a service the deployment configured as one that may not
+	// delete anything or administer a board, whatever its group is granted.
+	Restricted bool
 }
 
 // normalGroups is how a list of group names from anywhere becomes the list a
@@ -274,6 +279,16 @@ type Config struct {
 	Verifier interface {
 		Verify(ctx context.Context, token string) (User, error)
 	}
+	// Workload verifies a pod's service account token in ModeAccess. Nil, the
+	// default, leaves X-Workload-Token unread.
+	Workload interface {
+		Verify(ctx context.Context, token string) (User, error)
+	}
+	// OnWorkloadError is called with the reason a workload token was refused.
+	OnWorkloadError func(err error)
+	// RestrictedServices names the services that may not delete or administer,
+	// for the one service identity that is not a workload token: the header.
+	RestrictedServices []string
 	// OnError is called when an assertion is present but does not verify.
 	// The request continues as anonymous rather than being refused here,
 	// because refusing on a verification error would turn a key rotation into
@@ -325,6 +340,11 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 		onErr = func(error) {}
 	}
 
+	onWorkloadErr := cfg.OnWorkloadError
+	if onWorkloadErr == nil {
+		onWorkloadErr = func(error) {}
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var u User
@@ -355,9 +375,41 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				// value is not read. The network policy in front of the port
 				// is the trust basis — see the package doc on what a header is
 				// worth, and docs/adr/0005.
-				if u.Anonymous() && cfg.ServiceHeader != "" && r.Header.Get(cfg.ServiceHeader) != "" {
-					u = User{Service: ServiceCaller, Groups: normalGroups([]string{cfg.ServiceGroup})}
+				//
+				// A request with a workload token never gets this far into the
+				// header: the token decides, or the request is refused.
+				switch tokens := r.Header.Values(WorkloadTokenHeader); {
+				case cfg.Workload != nil && len(tokens) > 0:
+					if !u.Anonymous() {
+						refuse(w, r, "Send one identity: a sign-in or a workload token, not both.")
+						return
+					}
+					if len(tokens) != 1 {
+						refuse(w, r, "The workload token was refused.")
+						return
+					}
+					v, err := cfg.Workload.Verify(r.Context(), tokens[0])
+					if err != nil {
+						onWorkloadErr(err)
+						refuse(w, r, "The workload token was refused.")
+						return
+					}
+					u = v
+				case u.Anonymous() && cfg.ServiceHeader != "" && r.Header.Get(cfg.ServiceHeader) != "":
+					u = User{
+						Service:    ServiceCaller,
+						Groups:     normalGroups([]string{cfg.ServiceGroup}),
+						Restricted: slices.Contains(cfg.RestrictedServices, ServiceCaller),
+					}
 				}
+			}
+			// The service layer refuses what a restricted service may not do.
+			// This refuses the two shapes a delete takes on the wire as well,
+			// so that a route added later is closed before anybody thinks
+			// about it.
+			if u.Restricted && deletes(r) {
+				refuse(w, r, "This service may not delete.")
+				return
 			}
 			if u.Anonymous() {
 				if cfg.Required && !ProbePath(r.URL.Path) {
@@ -373,4 +425,22 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// deletes reports whether a request is a DELETE, or one of the pages' POSTs
+// that stand in for one.
+func deletes(r *http.Request) bool {
+	return r.Method == http.MethodDelete ||
+		(r.Method == http.MethodPost && strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/delete"))
+}
+
+// refuse answers 403, as the error object the JSON API promises under /api/.
+func refuse(w http.ResponseWriter, r *http.Request, msg string) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+		return
+	}
+	http.Error(w, msg, http.StatusForbidden)
 }

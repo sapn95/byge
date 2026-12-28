@@ -87,6 +87,7 @@ networkPolicy:
   # connector or an ingress controller goes:
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cloudflared}}
   allowFrom: []
+  # With workloadIdentity.enabled the API server has to be in here too.
   # Extra egress. DNS and the bundled Postgres are already allowed, and
   # everything else the pod talks to has to be named here: an external database,
   # the sign-in provider behind auth.enabled, an S3 bucket for backup.s3.
@@ -274,6 +275,33 @@ auth:
   resources:
     requests: {cpu: 25m, memory: 64Mi}
     limits: {memory: 192Mi}
+
+# Pods in this cluster as callers, each with its own projected service account
+# token; see docs/adr/0014. Read in AUTH_MODE=access only, which app.extraEnv
+# sets together with ACCESS_TEAM_DOMAIN and ACCESS_AUD.
+#
+# Enabling it gives the app a ServiceAccount, a ClusterRole with `create` on
+# tokenreviews and nothing else, and a projected token and CA of its own.
+workloadIdentity:
+  enabled: false
+  # The audience the calling pods project their tokens with.
+  audience: byge
+  # Who may call, and as what:
+  #  - user: system:serviceaccount:<namespace>:<account>
+  #    service: bot     # the author shown is service:bot
+  #    group: bots      # grant this group on a board's access page
+  accounts: []
+  # Service names that may not delete anything or administer a board.
+  restrictedServices: []
+  serviceAccount:
+    # false: name one that exists.
+    create: true
+    name: ""
+  rbac:
+    # false when the ClusterRole and its binding are made elsewhere.
+    create: true
+  # The lifetime of the app's own token. The kubelet renews it.
+  tokenExpirationSeconds: 3600
 
 app:
   logLevel: info      # debug | info | warn | error

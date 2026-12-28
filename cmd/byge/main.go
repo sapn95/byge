@@ -10,6 +10,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -166,13 +167,19 @@ func serve(ctx context.Context, cfg config.Config, st store.Store, log *slog.Log
 	}
 	defer waitForBackups()
 
+	workload, err := workloadVerifier(cfg)
+	if err != nil {
+		log.Error("workload tokens", "err", err)
+		return 1
+	}
+
 	// One handler tree: the pages, with the JSON API mounted under /api/v1/ and
 	// wrapped in the same middleware, so both read identity from the same place.
 	// This is the only package that imports both.
 	srv := &http.Server{
-		Handler: identityMiddleware(cfg, log)(web.New(svc, st.Ping, log,
+		Handler: identityMiddleware(cfg, log, workload)(web.New(svc, st.Ping, log,
 			web.WithBuild(version, commit), web.WithAvatars(cfg.Avatars),
-			web.WithViewers(viewers(cfg)), web.WithServiceGroup(cfg.AuthServiceGroup),
+			web.WithViewers(viewers(cfg)), web.WithServiceGroup(serviceGroup(cfg)),
 			web.WithAPI(api.New(svc, log)))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -207,11 +214,42 @@ func serve(ctx context.Context, cfg config.Config, st store.Store, log *slog.Log
 	return 0
 }
 
+// kubernetesAPI is where a pod reaches its own API server.
+const kubernetesAPI = "https://kubernetes.default.svc"
+
+// serviceAccountDir is where Kubernetes mounts a pod's own token and the CA.
+const serviceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount/"
+
+// workloadVerifier builds the TokenReview client, or nil when workload tokens
+// are not configured.
+func workloadVerifier(cfg config.Config) (*identity.WorkloadVerifier, error) {
+	if cfg.AuthWorkloadAudience == "" {
+		return nil, nil
+	}
+	accounts := make([]identity.WorkloadAccount, 0, len(cfg.AuthWorkloadAccounts))
+	for _, a := range cfg.AuthWorkloadAccounts {
+		accounts = append(accounts, identity.WorkloadAccount(a))
+	}
+	return identity.NewWorkloadVerifier(kubernetesAPI, cfg.AuthWorkloadAudience,
+		cmp.Or(cfg.AuthWorkloadOwnFile, serviceAccountDir+"token"),
+		cmp.Or(cfg.AuthWorkloadCAFile, serviceAccountDir+"ca.crt"),
+		accounts, cfg.AuthRestrictedService)
+}
+
+// serviceGroup is the group the access page suggests as a service's: the
+// header caller's, else the first workload account's.
+func serviceGroup(cfg config.Config) string {
+	if cfg.AuthServiceHeader == "" && len(cfg.AuthWorkloadAccounts) > 0 {
+		return cfg.AuthWorkloadAccounts[0].Group
+	}
+	return cfg.AuthServiceGroup
+}
+
 // identityMiddleware builds the request-identity layer from the configuration.
 // In none mode it is a pass-through, so the board works with no identity
 // provider at all and the rest of the app does not have to know the
 // difference: every handler reads identity.FromContext and gets the zero user.
-func identityMiddleware(cfg config.Config, log *slog.Logger) func(http.Handler) http.Handler {
+func identityMiddleware(cfg config.Config, log *slog.Logger, workload *identity.WorkloadVerifier) func(http.Handler) http.Handler {
 	ic := identity.Config{
 		Mode:         identity.Mode(cfg.AuthMode),
 		Header:       cfg.AuthHeader,
@@ -234,6 +272,14 @@ func identityMiddleware(cfg config.Config, log *slog.Logger) func(http.Handler) 
 		// there whatever the env var says.
 		ic.ServiceHeader = cfg.AuthServiceHeader
 		ic.ServiceGroup = cfg.AuthServiceGroup
+		ic.RestrictedServices = cfg.AuthRestrictedService
+		// Assigned only when there is one: a nil pointer in the interface
+		// would read as configured.
+		if workload != nil {
+			ic.Workload = workload
+			ic.OnWorkloadError = func(err error) { log.Warn("workload token refused", "err", err) }
+			log.Info("workload tokens enabled", "accounts", len(cfg.AuthWorkloadAccounts))
+		}
 	}
 	if cfg.AuthMode != config.AuthNone {
 		anonymous := "served"
