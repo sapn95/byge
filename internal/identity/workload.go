@@ -44,10 +44,25 @@ const (
 	maxWorkloadToken = 8 << 10
 	// positiveTTL is how long one accepted answer is reused.
 	positiveTTL = 30 * time.Second
+	// maxSources bounds the addresses whose rate is tracked.
+	maxSources = 1024
 	// maxCached bounds the cache. Only accepted tokens are kept, so junk
 	// cannot fill it.
 	maxCached = 128
 )
+
+// ErrWorkloadUnavailable means the token could not be checked: the rate limit
+// is spent, or the API server did not answer. It says nothing about the token,
+// so the caller is told to try again, and is still nobody.
+var ErrWorkloadUnavailable = errors.New("identity: workload tokens cannot be checked right now")
+
+// flight is one review under way, shared by everybody who sent that token. The
+// result is written before done is closed.
+type flight struct {
+	done chan struct{}
+	user User
+	err  error
+}
 
 // bucket is a token bucket. It is what keeps a flood of made-up tokens from
 // becoming a flood of requests to the API server.
@@ -100,10 +115,14 @@ type WorkloadVerifier struct {
 	// Timeout bounds one review. Zero means reviewTimeout.
 	Timeout time.Duration
 
-	mu    sync.Mutex
-	cache map[[sha256.Size]byte]reviewed
-	// Two buckets, so that junk spending the first cannot stop a token that was
-	// accepted before from being reviewed again.
+	mu      sync.Mutex
+	cache   map[[sha256.Size]byte]reviewed
+	flights map[[sha256.Size]byte]*flight
+	// A token not seen before is paid for twice: by the address that sent it,
+	// and then by all addresses together, which is what protects the API
+	// server. One address refills far slower than the total, so it cannot
+	// use the total up. Tokens accepted before have a budget of their own.
+	sources map[string]*bucket
 	unknown bucket
 	known   bucket
 }
@@ -176,8 +195,42 @@ func tokenExpiry(token string) (time.Time, error) {
 	return time.Unix(c.Exp, 0), nil
 }
 
+// allow charges one review to the budgets it comes out of. The caller holds
+// the lock.
+func (v *WorkloadVerifier) allow(known bool, peer string, now time.Time) bool {
+	if known {
+		v.known.burst, v.known.rate = 20, 10
+		return v.known.take(now)
+	}
+	b, ok := v.sources[peer]
+	if !ok {
+		if v.sources == nil {
+			v.sources = map[string]*bucket{}
+		}
+		// The one heard from longest ago makes room. It starts over with a
+		// full burst, and the total still holds.
+		if len(v.sources) >= maxSources {
+			oldest, at := "", now
+			for p, s := range v.sources {
+				if oldest == "" || s.at.Before(at) {
+					oldest, at = p, s.at
+				}
+			}
+			delete(v.sources, oldest)
+		}
+		b = &bucket{burst: 5, rate: 1}
+		v.sources[peer] = b
+	}
+	if !b.take(now) {
+		return false
+	}
+	v.unknown.burst, v.unknown.rate = 30, 10
+	return v.unknown.take(now)
+}
+
 // Verify returns the service a token belongs to. Every failure is an error.
-func (v *WorkloadVerifier) Verify(ctx context.Context, token string) (User, error) {
+// peer is the address of the TCP connection, never one a header names.
+func (v *WorkloadVerifier) Verify(ctx context.Context, token, peer string) (User, error) {
 	if token == "" || len(token) > maxWorkloadToken {
 		return User{}, errors.New("identity: workload token is empty or too long")
 	}
@@ -199,36 +252,57 @@ func (v *WorkloadVerifier) Verify(ctx context.Context, token string) (User, erro
 		v.mu.Unlock()
 		return e.user, nil
 	}
-	b := &v.unknown
-	b.burst, b.rate = 10, 2
-	if known {
-		b = &v.known
-		b.burst, b.rate = 20, 10
+	f, running := v.flights[key]
+	if !running {
+		if !v.allow(known, peer, now) {
+			v.mu.Unlock()
+			return User{}, fmt.Errorf("%w: too many token reviews", ErrWorkloadUnavailable)
+		}
+		if v.flights == nil {
+			v.flights = map[[sha256.Size]byte]*flight{}
+		}
+		f = &flight{done: make(chan struct{})}
+		v.flights[key] = f
+		// Detached from this request: the others waiting on it must not
+		// fail because this caller hung up. The timeout still bounds it.
+		go v.fly(context.WithoutCancel(ctx), key, token, exp, now, f)
 	}
-	allowed := b.take(now)
 	v.mu.Unlock()
-	if !allowed {
-		return User{}, errors.New("identity: too many token reviews, try again shortly")
-	}
 
+	select {
+	case <-f.done:
+		return f.user, f.err
+	case <-ctx.Done():
+		return User{}, fmt.Errorf("%w: %w", ErrWorkloadUnavailable, ctx.Err())
+	}
+}
+
+// fly runs one review and hands the result to everybody waiting for it.
+func (v *WorkloadVerifier) fly(ctx context.Context, key [sha256.Size]byte, token string, exp, asked time.Time, f *flight) {
 	u, err := v.review(ctx, token)
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if err != nil {
+	defer close(f.done)
+	delete(v.flights, key)
+	switch {
+	case err != nil:
+		// A token the server no longer accepts loses its place among the
+		// known ones, and with it the budget junk cannot touch.
 		if errors.Is(err, errRefused) {
 			delete(v.cache, key)
 		}
-		return User{}, err
-	}
-	// Counted from before the call, so a slow answer does not stretch it.
+		f.err = err
 	// The answer can arrive after the token has run out.
-	if !v.now().Before(exp) {
-		return User{}, errors.New("identity: workload token has expired")
+	case !v.now().Before(exp):
+		f.err = errors.New("identity: workload token has expired")
+	default:
+		// The expiry is checked before the cache is read, so this never
+		// outlives it. Counted from before the call, so a slow answer does
+		// not stretch it.
+		f.user = u
+		v.put(key, reviewed{user: u, fresh: asked.Add(positiveTTL), exp: exp}, asked)
 	}
-	// The expiry is checked before the cache is read, so this never outlives it.
-	v.put(key, reviewed{user: u, fresh: now.Add(positiveTTL), exp: exp}, now)
-	return u, nil
 }
 
 // put stores an accepted token, making room first. The caller holds the lock.
@@ -279,7 +353,7 @@ var errRefused = errors.New("identity: workload token refused")
 func (v *WorkloadVerifier) review(ctx context.Context, token string) (User, error) {
 	own, err := v.ownToken()
 	if err != nil {
-		return User{}, err
+		return User{}, fmt.Errorf("%w: %w", ErrWorkloadUnavailable, err)
 	}
 	in := tokenReview{APIVersion: "authentication.k8s.io/v1", Kind: "TokenReview"}
 	in.Spec.Token, in.Spec.Audiences = token, []string{v.Audience}
@@ -302,15 +376,18 @@ func (v *WorkloadVerifier) review(ctx context.Context, token string) (User, erro
 	req.Header.Set("Accept", "application/json")
 	res, err := v.HTTP.Do(req)
 	if err != nil {
-		return User{}, fmt.Errorf("identity: token review: %w", err)
+		return User{}, fmt.Errorf("%w: token review: %w", ErrWorkloadUnavailable, err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= http.StatusInternalServerError {
+		return User{}, fmt.Errorf("%w: API server answered %d", ErrWorkloadUnavailable, res.StatusCode)
+	}
 	if res.StatusCode != http.StatusCreated && res.StatusCode != http.StatusOK {
 		return User{}, fmt.Errorf("identity: token review: API server answered %d", res.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxReviewBody+1))
 	if err != nil {
-		return User{}, fmt.Errorf("identity: token review: %w", err)
+		return User{}, fmt.Errorf("%w: token review: %w", ErrWorkloadUnavailable, err)
 	}
 	if len(raw) > maxReviewBody {
 		return User{}, errors.New("identity: token review: answer is too large")

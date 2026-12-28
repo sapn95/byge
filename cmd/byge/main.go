@@ -277,7 +277,10 @@ func identityMiddleware(cfg config.Config, log *slog.Logger, workload *identity.
 		// would read as configured.
 		if workload != nil {
 			ic.Workload = workload
-			ic.OnWorkloadError = func(err error) { log.Warn("workload token refused", "err", err) }
+			ic.OnRefusal = func(method, path, peer, reason string, suppressed int) {
+				log.Warn("request refused", "method", method, "path", path, "peer", peer,
+					"reason", reason, "suppressed", suppressed)
+			}
 			log.Info("workload tokens enabled", "accounts", len(cfg.AuthWorkloadAccounts))
 		}
 	}

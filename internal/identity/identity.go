@@ -21,10 +21,14 @@ package identity
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 )
 
@@ -282,10 +286,14 @@ type Config struct {
 	// Workload verifies a pod's service account token in ModeAccess. Nil, the
 	// default, leaves X-Workload-Token unread.
 	Workload interface {
-		Verify(ctx context.Context, token string) (User, error)
+		Verify(ctx context.Context, token, peer string) (User, error)
 	}
-	// OnWorkloadError is called with the reason a workload token was refused.
-	OnWorkloadError func(err error)
+	// OnRefusal is told about requests this middleware turns away, at a
+	// bounded rate. suppressed counts the ones since the last call that it was
+	// not told about. No token and no header value is among the arguments.
+	OnRefusal func(method, path, peer, reason string, suppressed int)
+	// Now is the clock that rate runs on.
+	Now func() time.Time
 	// RestrictedServices names the services that may not delete or administer,
 	// for the one service identity that is not a workload token: the header.
 	RestrictedServices []string
@@ -340,9 +348,11 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 		onErr = func(error) {}
 	}
 
-	onWorkloadErr := cfg.OnWorkloadError
-	if onWorkloadErr == nil {
-		onWorkloadErr = func(error) {}
+	refused := refusalLog(cfg.OnRefusal, cfg.Now)
+	// turnAway refuses and says so in the log.
+	turnAway := func(w http.ResponseWriter, r *http.Request, status int, msg, reason string) {
+		refused(r, reason)
+		refuse(w, r, status, msg)
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -381,17 +391,23 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				switch tokens := r.Header.Values(WorkloadTokenHeader); {
 				case cfg.Workload != nil && len(tokens) > 0:
 					if !u.Anonymous() {
-						refuse(w, r, "Send one identity: a sign-in or a workload token, not both.")
+						turnAway(w, r, http.StatusForbidden, "Send one identity: a sign-in or a workload token, not both.",
+							"a sign-in and a workload token on one request")
 						return
 					}
 					if len(tokens) != 1 {
-						refuse(w, r, "The workload token was refused.")
+						turnAway(w, r, http.StatusForbidden, "The workload token was refused.", "more than one workload token")
 						return
 					}
-					v, err := cfg.Workload.Verify(r.Context(), tokens[0])
+					v, err := cfg.Workload.Verify(r.Context(), tokens[0], peerHost(r))
+					if errors.Is(err, ErrWorkloadUnavailable) {
+						w.Header().Set("Retry-After", retryAfter)
+						turnAway(w, r, http.StatusServiceUnavailable,
+							"The workload token cannot be checked right now, try again.", err.Error())
+						return
+					}
 					if err != nil {
-						onWorkloadErr(err)
-						refuse(w, r, "The workload token was refused.")
+						turnAway(w, r, http.StatusForbidden, "The workload token was refused.", err.Error())
 						return
 					}
 					u = v
@@ -408,7 +424,8 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			// so that a route added later is closed before anybody thinks
 			// about it.
 			if u.Restricted && deletes(r) {
-				refuse(w, r, "This service may not delete.")
+				turnAway(w, r, http.StatusForbidden, "This service may not delete.",
+					"service "+u.Service+" may not delete")
 				return
 			}
 			if u.Anonymous() {
@@ -416,6 +433,11 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 					// 403 rather than 401: there is no scheme a browser could
 					// satisfy by asking again, and whatever should have signed
 					// this request in was not in front of it.
+					// Said in the log only where workload tokens are on, so a
+					// deployment without them logs what it always did.
+					if cfg.Workload != nil {
+						refused(r, "no identity")
+					}
 					http.Error(w, "This board is only reachable through the sign-in in front of it.", http.StatusForbidden)
 					return
 				}
@@ -434,13 +456,63 @@ func deletes(r *http.Request) bool {
 		(r.Method == http.MethodPost && strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/delete"))
 }
 
-// refuse answers 403, as the error object the JSON API promises under /api/.
-func refuse(w http.ResponseWriter, r *http.Request, msg string) {
+// retryAfter is what a caller is told to wait, in seconds, when its token could
+// not be checked.
+const retryAfter = "5"
+
+// peerHost is the address of the TCP connection, without the port. No header
+// is read: the caller writes those.
+func peerHost(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// maxLoggedPath keeps a long path from making a long log line.
+const maxLoggedPath = 256
+
+// refusalLog hands refusals to report at a bounded rate, so that junk cannot
+// flood the log, and counts what it left out.
+func refusalLog(report func(method, path, peer, reason string, suppressed int), clock func() time.Time) func(*http.Request, string) {
+	if clock == nil {
+		clock = time.Now
+	}
+	var (
+		mu         sync.Mutex
+		lines      = bucket{burst: 10, rate: 1}
+		suppressed int
+	)
+	return func(r *http.Request, reason string) {
+		if report == nil {
+			return
+		}
+		mu.Lock()
+		if !lines.take(clock()) {
+			suppressed++
+			mu.Unlock()
+			return
+		}
+		left := suppressed
+		suppressed = 0
+		mu.Unlock()
+		path := r.URL.Path
+		if len(path) > maxLoggedPath {
+			path = path[:maxLoggedPath]
+		}
+		report(r.Method, path, peerHost(r), reason, left)
+	}
+}
+
+// refuse answers with status, as the error object the JSON API promises under
+// /api/.
+func refuse(w http.ResponseWriter, r *http.Request, status int, msg string) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusForbidden)
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
-	http.Error(w, msg, http.StatusForbidden)
+	http.Error(w, msg, status)
 }

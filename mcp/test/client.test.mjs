@@ -37,6 +37,7 @@ before(async () => {
     if (req.url === '/api/v1/html403') { res.writeHead(403, { 'Content-Type': 'text/html' }); return res.end('<html>Forbidden</html>'); }
     if (req.url === '/api/v1/json403') { res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end('{"error":"forbidden"}'); }
     if (req.url === '/api/v1/refused') { res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end('{"error":"The workload token was refused."}'); }
+    if (req.url === '/api/v1/busy') { res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '5' }); return res.end('{"error":"x"}'); }
     if (req.url === '/api/v1/text500') { res.writeHead(500, { 'Content-Type': 'text/plain' }); return res.end('boom'); }
     if (req.url === '/api/v1/html200') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end('<html></html>'); }
     if (req.url === '/api/v1/empty') { res.writeHead(204); return res.end(); }
@@ -210,6 +211,7 @@ test('token-file reads the token for every request and never follows a redirect 
   await assert.rejects(api.get('/api/v1/html403'), /workload token was refused/);
   await assert.rejects(api.get('/api/v1/refused'), e => e instanceof NotSignedIn);
   await assert.rejects(api.get('/api/v1/json403'), e => e instanceof ApiError);
+  await assert.rejects(api.get('/api/v1/busy'), e => e.status === 503 && /Try again in 5 seconds/.test(e.message) && !/refused/.test(e.message));
 
   // Nothing is sent, and the message does not quote the file.
   seen.length = 0;

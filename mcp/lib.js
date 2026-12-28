@@ -244,6 +244,11 @@ export function makeClient(cfg, auth = makeAuth(cfg), fetchImpl = fetch) {
         if (cfg.auth === 'token-file') throw new NotSignedIn(`${method} ${path}: ${res.status}, the workload token was refused.`);
         throw new NotSignedIn(`${method} ${path}: ${res.status} from in front of byge (not JSON). The sign-in was refused or has expired. Call byge_login.`);
       }
+      // byge could not check the token, which says nothing against it.
+      if (cfg.auth === 'token-file' && res.status === 503) {
+        const wait = res.headers.get('retry-after') || 'a few';
+        throw new ApiError(503, `${method} ${path}: 503, the workload token could not be checked right now. Try again in ${wait} seconds.`);
+      }
       // byge's own refusal of the token, not a board saying no to a caller.
       if (cfg.auth === 'token-file' && res.status === 403 && data?.error === 'The workload token was refused.') {
         throw new NotSignedIn(`${method} ${path}: 403, the workload token was refused.`);

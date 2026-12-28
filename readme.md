@@ -280,7 +280,8 @@ is (`TokenReview`) and the caller becomes `service:bot`, holding the group
 A restricted service cannot delete anything and cannot do what an owner does,
 whatever its group is granted. It can still create, edit, move, archive,
 restore and comment. A token that is wrong in any way is a `403`, and so is a
-token beside a Cloudflare sign-in. The app needs its own service account with
+token beside a Cloudflare sign-in. One that cannot be checked right now is a
+`503`, to be tried again. The app needs its own service account with
 `create` on `tokenreviews`; the Helm chart sets that up with
 `workloadIdentity.enabled`. See docs/adr/0014.
 

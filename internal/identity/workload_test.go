@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -110,7 +111,7 @@ func write(t *testing.T, path, body string) {
 }
 
 func (p *pod) verify(token string) (identity.User, error) {
-	return p.v.Verify(context.Background(), token)
+	return p.v.Verify(context.Background(), token, "10.0.0.1")
 }
 
 func TestWorkloadTokenIsReviewed(t *testing.T) {
@@ -260,8 +261,9 @@ func TestWorkloadJunkIsBounded(t *testing.T) {
 	for i := range 100 {
 		_, _ = p.verify(podToken(fmt.Sprint(i), workloadNow.Add(time.Hour)))
 	}
-	if got := a.calls.Load(); got != 11 {
-		t.Errorf("calls = %d, want the burst of 10 after the first", got)
+	// The first token came out of the same address's burst of 5, a minute ago.
+	if got := a.calls.Load(); got != 6 {
+		t.Errorf("calls = %d, want the burst of 5 after the first", got)
 	}
 
 	// The flood does not lock out a token that was accepted before.
@@ -418,5 +420,123 @@ func TestWorkloadTokenExpiringDuringTheReview(t *testing.T) {
 	}
 	if u, err := p.verify(podToken("a", workloadNow.Add(30*time.Second))); err == nil || a.calls.Load() != 1 {
 		t.Errorf("accepted as %+v, calls %d", u, a.calls.Load())
+	}
+}
+
+func TestWorkloadReviewTimesOut(t *testing.T) {
+	hang := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(hang) })
+	p := newPod(t, &apiServer{srv: srv})
+	p.v.Timeout = 20 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.verify(podToken("a", workloadNow.Add(time.Hour)))
+		done <- err
+	}()
+	// The guard only ends a run in which the timeout is gone.
+	select {
+	case err := <-done:
+		if !errors.Is(err, identity.ErrWorkloadUnavailable) {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a review of a hanging API server never ended")
+	}
+}
+
+// A revoked token is junk like any other. Left among the known ones it would
+// spend the budget that is there for the pods still accepted.
+func TestWorkloadRevokedTokenIsForgotten(t *testing.T) {
+	a := newAPIServer(t)
+	p := newPod(t, a)
+	tok := podToken("a", workloadNow.Add(time.Hour))
+	if _, err := p.verify(tok); err != nil {
+		t.Fatal(err)
+	}
+	p.now = workloadNow.Add(time.Minute)
+	a.body = answer(false, "")
+	for range 50 {
+		_, _ = p.verify(tok)
+	}
+	// One review that revokes it, then the address's burst of 5.
+	if got := a.calls.Load(); got != 1+1+5 {
+		t.Errorf("calls = %d, want 7", got)
+	}
+	if n := identity.CachedTokens(p.v); n != 0 {
+		t.Errorf("%d tokens still cached", n)
+	}
+}
+
+func TestWorkloadTrackedAddressesAreBounded(t *testing.T) {
+	a := newAPIServer(t)
+	a.body = answer(false, "")
+	p := newPod(t, a)
+	for i := range 3000 {
+		p.now = workloadNow.Add(time.Duration(i) * time.Millisecond)
+		_, _ = p.v.Verify(context.Background(), podToken(fmt.Sprint(i), workloadNow.Add(time.Hour)), fmt.Sprint("peer-", i))
+	}
+	if n := identity.TrackedAddresses(p.v); n != 1024 {
+		t.Errorf("%d addresses tracked, want 1024", n)
+	}
+}
+
+func TestRefusalsAreLoggedAtABoundedRate(t *testing.T) {
+	a := newAPIServer(t)
+	a.body = answer(false, "")
+	p := newPod(t, a)
+	type line struct {
+		method, path, peer, reason string
+		suppressed                 int
+	}
+	var lines []line
+	now := workloadNow
+	h := identity.Middleware(identity.Config{
+		Mode: identity.ModeAccess, Workload: p.v, Required: true,
+		Now: func() time.Time { return now },
+		OnRefusal: func(method, path, peer, reason string, suppressed int) {
+			lines = append(lines, line{method, path, peer, reason, suppressed})
+		},
+	})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	tok := podToken("secret-token", workloadNow.Add(time.Hour))
+	hit := func(method, target string, headers ...string) {
+		req := httptest.NewRequest(method, target, nil)
+		req.RemoteAddr = "10.0.0.9:5555"
+		req.Header.Set("X-Forwarded-For", "192.0.2.1")
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	const wh = identity.WorkloadTokenHeader
+
+	hit("GET", "/api/v1/boards?q=private", wh, tok)
+	hit("GET", "/x", wh, tok, wh, tok)
+	hit("GET", "/y")
+	if len(lines) != 3 {
+		t.Fatalf("lines = %+v, want one per refusal", lines)
+	}
+	first := lines[0]
+	if first.method != "GET" || first.path != "/api/v1/boards" || first.peer != "10.0.0.9" || first.reason == "" {
+		t.Errorf("line = %+v", first)
+	}
+	for _, l := range lines {
+		if text := fmt.Sprintf("%+v", l); strings.Contains(text, tok) || strings.Contains(text, "private") || strings.Contains(text, "192.0.2.1") {
+			t.Errorf("the line carries what it must not: %s", text)
+		}
+	}
+
+	for range 100 {
+		hit("GET", "/y")
+	}
+	if len(lines) != 10 {
+		t.Errorf("%d lines, want the burst of 10", len(lines))
+	}
+	now = now.Add(time.Second)
+	hit("GET", "/y")
+	if last := lines[len(lines)-1]; len(lines) != 11 || last.suppressed != 93 {
+		t.Errorf("%d lines, last %+v", len(lines), last)
 	}
 }

@@ -207,7 +207,8 @@ handler sees the request: a cross-site write and a panic.
 | `503` | `/readyz` only, when the database does not answer |
 
 In access mode a pod can also identify itself with `X-Workload-Token`, a
-projected service account token; a refused one is a `403`. See
+projected service account token; a refused one is a `403`, and one that cannot
+be checked right now is a `503` with `Retry-After`. See
 [0014](adr/0014-workload-tokens.md).
 
 Who is making the request comes from `AUTH_MODE`:
