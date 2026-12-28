@@ -209,6 +209,11 @@ ACCESS_GROUPS_CLAIM=       # AUTH_MODE=access only, the claim holding them, defa
 AUTH_BOOTSTRAP_OWNER=       # an address: the only caller who may claim an ownerless board, and who manages local groups
 AUTH_SERVICE_HEADER=        # AUTH_MODE=access only, its presence marks a trusted in-cluster caller
 AUTH_SERVICE_GROUP=         # the idp group that caller holds, to grant through the access page
+AUTH_WORKLOAD_AUDIENCE=     # AUTH_MODE=access only, the audience of the pods' tokens
+AUTH_WORKLOAD_ACCOUNTS=     # system:serviceaccount:<ns>:<account>=<service>:<group>, comma-separated
+AUTH_WORKLOAD_TOKEN_FILE=   # this app's own token; empty means the pod's service account
+AUTH_WORKLOAD_CA_FILE=      # the cluster CA; empty means the pod's service account
+AUTH_RESTRICTED_SERVICES=   # service names that may not delete or administer
 
 # Who the board says may see it. Shown in the app bar and enforced nowhere:
 # the sign-in in front of the board is what actually admits anybody.
@@ -257,6 +262,31 @@ with everything else, so the way to read a build off a running deployment
 becomes the footer on the board or `byge version` in the container. It needs
 `AUTH_MODE=proxy` or `access`, and the trade is that a key rotation the app
 cannot follow now refuses the page rather than drawing it signed out.
+
+#### Pods as callers
+
+A pod in the same Kubernetes cluster can prove who it is with a projected
+service account token instead of a stored secret. Set in access mode:
+
+```
+AUTH_WORKLOAD_AUDIENCE=byge
+AUTH_WORKLOAD_ACCOUNTS=system:serviceaccount:example:example-bot=bot:bots
+AUTH_RESTRICTED_SERVICES=bot
+```
+
+The pod sends the token in `X-Workload-Token`; byge asks the API server whose it
+is (`TokenReview`) and the caller becomes `service:bot`, holding the group
+`bots`. It reaches the boards that group is granted, like any other group.
+A restricted service cannot delete anything and cannot do what an owner does,
+whatever its group is granted. It can still create, edit, move, archive,
+restore and comment. A token that is wrong in any way is a `403`, and so is a
+token beside a Cloudflare sign-in. The app needs its own service account with
+`create` on `tokenreviews`; the Helm chart sets that up with
+`workloadIdentity.enabled`. See docs/adr/0014.
+
+To replace `AUTH_SERVICE_HEADER`, move the caller to a token, then remove the
+header variable. Until then anything that reaches the port can use the header,
+and so escape a restriction put on a pod's token.
 
 `AUTH_BOOTSTRAP_OWNER` is byge's global admin: the one address that may claim a
 board with no owner, and the one address that may manage the local groups. It is

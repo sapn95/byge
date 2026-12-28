@@ -139,6 +139,34 @@ Fail early on a values combination that would deploy something broken.
 {{- include "byge.validateDSNParts" . -}}
 {{- include "byge.validateAuth" . -}}
 {{- include "byge.validateBackup" . -}}
+{{- include "byge.validateWorkload" . -}}
+{{- end -}}
+
+{{- define "byge.validateWorkload" -}}
+{{- $w := .Values.workloadIdentity | default dict -}}
+{{- if $w.enabled -}}
+{{- if or (not $w.audience) (not $w.accounts) -}}
+{{- fail "workloadIdentity.enabled needs workloadIdentity.audience and at least one entry in workloadIdentity.accounts" -}}
+{{- end -}}
+{{- range $w.accounts -}}
+{{- if or (not .user) (not .service) (not .group) -}}
+{{- fail "every workloadIdentity.accounts entry needs user, service and group" -}}
+{{- end -}}
+{{- end -}}
+{{- if (.Values.auth | default dict).enabled -}}
+{{- fail "workloadIdentity is read in AUTH_MODE=access only, and auth.enabled runs the app in proxy mode" -}}
+{{- end -}}
+{{- if and (not ($w.serviceAccount | default dict).create) (not ($w.serviceAccount | default dict).name) -}}
+{{- fail "workloadIdentity.serviceAccount.create=false needs workloadIdentity.serviceAccount.name" -}}
+{{- end -}}
+{{- if and (.Values.networkPolicy | default dict).enabled (not (.Values.networkPolicy | default dict).allowTo) -}}
+{{- fail "workloadIdentity with networkPolicy.enabled needs the API server in networkPolicy.allowTo, or every token is refused" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "byge.serviceAccountName" -}}
+{{- .Values.workloadIdentity.serviceAccount.name | default (include "byge.fullname" .) -}}
 {{- end -}}
 
 {{/*

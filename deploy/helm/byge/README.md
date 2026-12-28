@@ -297,3 +297,28 @@ policy.
 ## Values
 
 See [`values.yaml`](values.yaml); every key is commented there.
+
+## Pods as callers
+
+`workloadIdentity.enabled` lets pods in the cluster call the board with their
+own service account token; see [0014](../../../docs/adr/0014-workload-tokens.md).
+It needs access mode, set through `app.extraEnv`:
+
+```yaml
+app:
+  extraEnv:
+    - {name: AUTH_MODE, value: access}
+    - {name: ACCESS_TEAM_DOMAIN, value: team.cloudflareaccess.com}
+    - {name: ACCESS_AUD, value: example-audience-tag}
+workloadIdentity:
+  enabled: true
+  accounts:
+    - user: system:serviceaccount:example:example-bot
+      service: bot
+      group: bots
+  restrictedServices: [bot]
+```
+
+The calling pod projects a token with `audience: byge` and sends it in
+`X-Workload-Token`. With `networkPolicy.enabled`, name the caller in
+`allowFrom` and the API server in `allowTo`.

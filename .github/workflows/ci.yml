@@ -311,6 +311,32 @@ jobs:
           nope --set postgres.password='has a space'
           nope --set auth.enabled=true
           nope --set auth.tls.enabled=true
+          # Pods as callers: off by default, and when on, the app may create
+          # token reviews and nothing else.
+          pods=(--set workloadIdentity.enabled=true
+                --set 'workloadIdentity.accounts[0].user=system:serviceaccount:example:bot'
+                --set 'workloadIdentity.accounts[0].service=bot'
+                --set 'workloadIdentity.accounts[0].group=bots'
+                --set 'workloadIdentity.restrictedServices={bot}')
+          ok "${pods[@]}"
+          ok --set workloadIdentity=null
+          rendered="$(helm template t deploy/helm/byge "${pods[@]}")"
+          for expected in "kind: ServiceAccount" "kind: ClusterRoleBinding" 'resources: ["tokenreviews"]' \
+                          'verbs: ["create"]' "system:serviceaccount:example:bot=bot:bots" \
+                          "name: AUTH_RESTRICTED_SERVICES" "name: kube-root-ca.crt"; do
+            if ! grep -qF -- "$expected" <<<"$rendered"; then
+              echo "::error::workloadIdentity renders without $expected"
+              exit 1
+            fi
+          done
+          if grep -qE -- "ClusterRole|ServiceAccount|AUTH_WORKLOAD" <<<"$(helm template t deploy/helm/byge)"; then
+            echo "::error::workloadIdentity is rendered without being enabled"
+            exit 1
+          fi
+          nope --set workloadIdentity.enabled=true
+          nope "${pods[@]}" "${auth[@]}"
+          nope "${pods[@]}" --set networkPolicy.enabled=true
+          nope "${pods[@]}" --set workloadIdentity.serviceAccount.create=false
           echo "all combinations behave"
 
   deploy:

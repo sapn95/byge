@@ -43,7 +43,8 @@ reaches it, so the server signs in the way the board is protected.
 | `BYGE_AUTH` | What it sends | When |
 |---|---|---|
 | `cloudflared` | `cf-access-token` from `cloudflared access token -app=$BYGE_URL` | Default for an `https://` URL. The agent acts as the person who signed in, so `@me` and comment authors are that person. |
-| `service-token` | `CF-Access-Client-Id` and `CF-Access-Client-Secret` | Default when `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set. A service token has no address: `@me` is a `403` for it, and it sees a board only once the board grants it. |
+| `service-token` | `CF-Access-Client-Id` and `CF-Access-Client-Secret` | Default when `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set. A service token has no address and no groups, so byge gives it no board at all: granting its id has no effect. It gets past Access and no further. |
+| `token-file` | `X-Workload-Token`, read from `BYGE_TOKEN_FILE` for every request | A pod in the board's cluster, with a projected service account token. The board has to be configured for it. |
 | `none` | nothing | Default for an `http://` URL, such as a board on localhost or reached inside a cluster. |
 
 With `cloudflared`, sign in once with `cloudflared access login $BYGE_URL`, or
@@ -51,6 +52,11 @@ let the agent call `byge_login`, which starts that and returns the URL to open.
 The token is cached until a minute before it expires and is fetched again from
 cloudflared after that. When the sign-in has run out, every tool says so and
 names `byge_login`.
+
+`token-file` is never picked by itself. It needs an `https://` URL, or `http://`
+to `localhost` or a host ending in `.svc` or `.svc.cluster.local`, and it never
+follows a redirect with the token. On the board's side see
+[0014](https://github.com/sapn95/byge/blob/homelab/docs/adr/0014-workload-tokens.md).
 
 `BYGE_HEADERS` adds headers to every request, as a JSON object. Behind a proxy
 that reads identity from a header (`AUTH_MODE=proxy`), that is

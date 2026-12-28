@@ -25,6 +25,9 @@ func probe(f reflect.StructField, def reflect.Value) string {
 	case reflect.Map:
 		return "probe@example.com=probe"
 	case reflect.Slice:
+		if f.Type == reflect.TypeOf([]WorkloadAccount(nil)) {
+			return "system:serviceaccount:example:example=probe:probe"
+		}
 		return "probe@example.com"
 	default:
 		return "probe-x"
