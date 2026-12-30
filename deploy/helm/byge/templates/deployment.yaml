@@ -172,6 +172,8 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
+            # As for the database: slow is not dead (postgres.yaml).
+            timeoutSeconds: 5
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 5

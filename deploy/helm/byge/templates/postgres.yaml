@@ -82,12 +82,17 @@ spec:
             # socket, which is ready before the port every client actually uses is.
             exec: {command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "{{ .Values.postgres.user }}", "-d", "{{ .Values.postgres.database }}"]}
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             # -h 127.0.0.1 forces the TCP path. Without it pg_isready checks the unix
             # socket, which is ready before the port every client actually uses is.
             exec: {command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "{{ .Values.postgres.user }}", "-d", "{{ .Values.postgres.database }}"]}
             initialDelaySeconds: 30
             periodSeconds: 15
+            # The default is one second. On a node short of memory pg_isready can
+            # take longer while the database is fine, and restarting a healthy
+            # database cuts every connection it has.
+            timeoutSeconds: 5
           resources: {{- toYaml .Values.postgres.resources | nindent 12 }}
           volumeMounts:
             - name: data
